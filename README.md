@@ -69,3 +69,6 @@ cd ComfyUI/custom_nodes
 git clone https://github.com/CjBloodZ/ComfyUI-Clarity-Art.git
 ```
 Дополнительные зависимости не требуются. Перезапустите ComfyUI и выберите `clarity_art` в KSampler.
+
+---
+**Author:** Cj
