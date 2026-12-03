@@ -3,7 +3,7 @@ name = "comfyui-clarity-art"
 description = "Universal paired Clarity Art Sampler & native-calibrated Spectral Scheduler for ComfyUI (Flow Matching & Classic Diffusion)."
 version = "1.0.0"
 authors = [{ name = "Cj" }]
-license = { file = "LICENSE" }
+license = { file = "LICENSE.md" }
 dependencies = []
 
 [project.urls]
