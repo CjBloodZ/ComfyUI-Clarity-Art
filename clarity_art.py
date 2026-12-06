@@ -23,8 +23,6 @@ import comfy.k_diffusion.sampling as k_diffusion_sampling
 import comfy.model_sampling
 import comfy.samplers
 
-_LOGGED_REGISTRATION = False
-
 
 # ============================================================================
 # 1. COMFYUI MODEL & ARCHITECTURE INSPECTION
@@ -99,6 +97,51 @@ def _is_const_flow(model_sampling: Any, sigma_max: float | None = None) -> bool:
     return True
 
 
+def _is_pdd_grid_model(model_sampling: Any) -> bool:
+    """Returns True for piecewise-distilled discrete-grid models (e.g. MiniMax-H3-Image PDD)."""
+    return (
+        model_sampling is not None
+        and (hasattr(model_sampling, "grid") or hasattr(model_sampling, "_grid"))
+        and callable(getattr(model_sampling, "sigma", None))
+    )
+
+
+def _is_flow_map_model(model: Any) -> bool:
+    """Returns True when the underlying DiT exposes a distilled target-time flow_map head."""
+    candidates: list[Any] = []
+    seen: set[int] = set()
+
+    def _push(obj: Any) -> None:
+        if obj is not None and id(obj) not in seen:
+            seen.add(id(obj))
+            candidates.append(obj)
+
+    _push(model)
+    if model is not None:
+        _push(getattr(model, "model", None))
+        _push(getattr(model, "inner_model", None))
+        mp = getattr(model, "model_patcher", None)
+        _push(mp)
+        if mp is not None:
+            _push(getattr(mp, "model", None))
+        inner = getattr(model, "inner_model", None)
+        if inner is not None:
+            _push(getattr(inner, "inner_model", None))
+            _push(getattr(inner, "model_patcher", None))
+            _push(getattr(inner, "diffusion_model", None))
+            inner2 = getattr(inner, "inner_model", None)
+            if inner2 is not None:
+                _push(getattr(inner2, "diffusion_model", None))
+
+    for holder in candidates:
+        if bool(getattr(holder, "flow_map", False)):
+            return True
+        dm = getattr(holder, "diffusion_model", None)
+        if dm is not None and bool(getattr(dm, "flow_map", False)):
+            return True
+    return False
+
+
 def _infer_shift_from_sigmas(model_sampling: Any) -> float | None:
     """
     Recovers the linear Mobius shift s from a precomputed sigma table via the midpoint identity:
@@ -110,7 +153,6 @@ def _infer_shift_from_sigmas(model_sampling: Any) -> float | None:
     if not isinstance(sigmas, torch.Tensor) or len(sigmas) < 4:
         return None
 
-    # Handle both ascending (0..1) and descending (1..0) sigma tables
     if float(sigmas[0].item()) <= float(sigmas[-1].item()):
         i = len(sigmas) // 2 - 1
         t = (i + 1) / len(sigmas)
@@ -125,28 +167,6 @@ def _infer_shift_from_sigmas(model_sampling: Any) -> float | None:
         if math.isfinite(alpha) and alpha >= 0.5:
             return float(alpha)
     return None
-
-
-def _get_model_class_name(model: Any) -> str:
-    if model is None:
-        return ""
-    base = getattr(model, "model", model)
-    cfg = getattr(base, "model_config", None)
-    parts = [type(base).__name__]
-    if cfg is not None:
-        parts.append(type(cfg).__name__)
-    return " ".join(parts).lower()
-
-
-def _is_turbo_or_distilled(model: Any, shift: float, num_steps: int) -> bool:
-    """Detects few-step / distilled models where uniform native spacing should stay untouched."""
-    if num_steps <= 12:
-        return True
-    if shift <= 1.01:
-        return True
-    name = _get_model_class_name(model)
-    markers = ("turbo", "schnell", "lcm", "lightning", "hyper", "distill", "4step", "8step")
-    return any(m in name for m in markers)
 
 
 # ============================================================================
@@ -173,6 +193,33 @@ def _compute_qwen21_shift(width: int, height: int) -> float:
     return float(math.exp(mu))
 
 
+def _compute_fibo2_shift(width: int, height: int) -> float:
+    """Dynamic resolution shift for FIBO 2 (16x spatial tokenization)."""
+    tokens = max(1, (int(height) // 16) * (int(width) // 16))
+    m = (1.15 - 0.5) / (4096.0 - 256.0)
+    mu = max(0.25, tokens * m + 0.5 - m * 256.0)
+    return float(math.exp(mu))
+
+
+def _resolve_base_model_name(model: Any) -> str:
+    """Extracts lowercase BaseModel class name across ModelPatcher, CFGGuider, and inner wrappers."""
+    if model is None:
+        return ""
+    for candidate in (
+        getattr(getattr(model, "model_patcher", None), "model", None),
+        getattr(model, "model", None),
+        getattr(getattr(model, "inner_model", None), "inner_model", None),
+        getattr(model, "inner_model", None),
+        model,
+    ):
+        if candidate is not None:
+            name = type(candidate).__name__.lower()
+            if name not in ("_m", "cfg_guider", "cfgguider", "modelpatcher", "ksamplerx0inpaint"):
+                return name
+    base = getattr(model, "model", model)
+    return type(base).__name__.lower()
+
+
 def _detect_optimal_shift(
     model_sampling: Any,
     *,
@@ -187,7 +234,7 @@ def _detect_optimal_shift(
     Resolves the linear Mobius shift factor s for Flow Matching models in ComfyUI:
       - Respects manual override when shift_mode == "manual" (and shift_override > 0)
       - Respects ModelSamplingFlux / ModelSamplingSD3 / ModelSamplingAuraFlow patches automatically
-      - Supports dynamic resolution shifts for Qwen 2.1 and FLUX.2 / Klein
+      - Supports dynamic resolution shifts for FIBO 2, Qwen 2.1, and FLUX.2 / Klein
       - Reads exact native shift directly from ModelSamplingFlux (exp(mu)) and ModelSamplingDiscreteFlow (shift)
     """
     if shift_mode == "manual" and shift_override > 0.0:
@@ -201,8 +248,7 @@ def _detect_optimal_shift(
         return _compute_qwen21_shift(width, height)
 
     if shift_mode == "auto" and model is not None:
-        base = getattr(model, "model", model)
-        cls_name = type(base).__name__.lower()
+        cls_name = _resolve_base_model_name(model)
 
         if cls_name == "qwenimage21" and isinstance(model_sampling, comfy.model_sampling.ModelSamplingFlux):
             cur_mu = float(getattr(model_sampling, "shift", 0.69))
@@ -214,6 +260,13 @@ def _detect_optimal_shift(
             if abs(cur_mu - 2.02) < 1e-4:
                 mu = _compute_empirical_flux2_mu(width, height, steps)
                 return float(min(32.0, math.exp(max(0.1, mu))))
+
+        if "fibo2" in cls_name:
+            if isinstance(model_sampling, comfy.model_sampling.ModelSamplingFlux):
+                cur_mu = float(getattr(model_sampling, "shift", 1.15))
+                if abs(cur_mu - 1.15) > 1e-4:
+                    return float(max(0.5, math.exp(cur_mu)))
+            return _compute_fibo2_shift(width, height)
 
     if model_sampling is not None:
         if isinstance(model_sampling, comfy.model_sampling.ModelSamplingFlux):
@@ -237,7 +290,7 @@ def _detect_optimal_shift(
 
 
 # ============================================================================
-# 3. CLARITY ART SCHEDULER
+# 3. CLARITY ART SCHEDULER (FLOW S-DETAIL + CLASSIC BETA-KARRAS)
 # ============================================================================
 
 def clarity_art_scheduler(
@@ -252,6 +305,7 @@ def clarity_art_scheduler(
     model: Any = None,
     sigma_min: float | None = None,
     sigma_max: float | None = None,
+    rho: float = 7.0,
     device: str | torch.device = "cpu",
 ) -> torch.Tensor:
     """
@@ -259,46 +313,46 @@ def clarity_art_scheduler(
       - Strictly monotonic float64 -> float32 grid of length (steps + 1), ending at 0.0.
       - Reads each model's native shift (ModelSamplingFlux / ModelSamplingDiscreteFlow / patches).
       - Preserves piecewise-distilled grids (e.g. MiniMax-H3-Image PDD).
-      - Applies a gentle C-infinity cubic detail tail on multi-step non-Turbo runs (>= 16 steps, shift < 10).
-      - Uses a smooth warped Beta-Karras schedule for classic diffusion models (SDXL / SD 1.5 / V-Pred / EDM).
+      - Applies a gentle analytical S-detail curve across all step counts, smoothly softening
+        the terminal cliff on both low/mid-shift and high-shift checkpoints (FLUX.3 shift=16).
+      - Uses a smooth Beta-Karras schedule for classic diffusion models (SDXL / SD 1.5 / V-Pred / EDM).
     """
     steps = max(1, int(steps))
     ms = _extract_model_sampling(model_sampling)
     is_flow = _is_const_flow(ms, sigma_max=sigma_max)
 
     if is_flow:
-        # Custom piecewise-distilled grid models (e.g. MiniMax-H3-Image PDD)
-        if ms is not None and (hasattr(ms, "grid") or hasattr(ms, "_grid")) and callable(getattr(ms, "sigma", None)):
+        if _is_pdd_grid_model(ms):
             mult = float(getattr(ms, "multiplier", 1000.0))
             ts = torch.linspace(1.0, 0.0, steps + 1, dtype=torch.float32, device=device)[:-1] * mult
             sigs = ms.sigma(ts).to(device=device, dtype=torch.float32)
             return torch.cat([sigs, torch.zeros(1, dtype=torch.float32, device=device)])
 
-        u = torch.linspace(0.0, 1.0, steps + 1, dtype=torch.float64, device=device)
-        shift = _detect_optimal_shift(
-            ms,
-            steps=steps,
-            width=width,
-            height=height,
-            shift_mode=shift_mode,
-            shift_override=shift_override,
-            model=model,
-        )
+        if steps == 1:
+            sigmas = torch.tensor([1.0, 0.0], dtype=torch.float64, device=device)
+        else:
+            u = torch.linspace(0.0, 1.0, steps + 1, dtype=torch.float64, device=device)
+            shift = _detect_optimal_shift(
+                ms,
+                steps=steps,
+                width=width,
+                height=height,
+                shift_mode=shift_mode,
+                shift_override=shift_override,
+                model=model,
+            )
 
-        is_turbo = _is_turbo_or_distilled(model, shift, steps)
-        gamma = max(0.0, min(0.50, float(detail_curve)))
+            c_base = 0.16 if shift < 10.0 else 0.30
+            c_tail = c_base * (max(0.0, min(0.50, float(detail_curve))) / 0.25)
+            if c_tail > 0.0:
+                u = u + c_tail * (u ** 2) * (1.0 - u)
+                u[0] = 0.0
+                u[-1] = 1.0
 
-        # Gentle cubic detail tail: u_adj = u + gamma * u^3 * (1 - u)
-        # Strictly monotonic for gamma in [0, 0.5]; softens the final landing cliff without disturbing composition.
-        if steps >= 16 and not is_turbo and shift < 10.0 and gamma > 0.0:
-            u = u + gamma * (u ** 3) * (1.0 - u)
-            u[0] = 0.0
-            u[-1] = 1.0
-
-        raw_sigma = 1.0 - u
-        sigmas = (shift * raw_sigma) / (1.0 + (shift - 1.0) * raw_sigma)
-        sigmas[0] = 1.0
-        sigmas[-1] = 0.0
+            raw_sigma = 1.0 - u
+            sigmas = (shift * raw_sigma) / (1.0 + (shift - 1.0) * raw_sigma)
+            sigmas[0] = 1.0
+            sigmas[-1] = 0.0
 
         m_smin, m_smax = 0.0, 1.0
         tbl = getattr(ms, "sigmas", None) if ms is not None else None
@@ -355,22 +409,22 @@ def clarity_art_scheduler(
     tw = pow_a / (pow_a + (1.0 - tc).pow(beta_b))
     tw[0], tw[-1] = 0.0, 1.0
 
-    rho = 7.0
-    s_max_inv = s_max ** (1.0 / rho)
-    s_min_inv = s_min ** (1.0 / rho)
-    sigmas = (s_max_inv + tw * (s_min_inv - s_max_inv)) ** rho
+    rho_val = max(2.0, min(12.0, float(rho or 7.0)))
+    s_max_inv = s_max ** (1.0 / rho_val)
+    s_min_inv = s_min ** (1.0 / rho_val)
+    sigmas = (s_max_inv + tw * (s_min_inv - s_max_inv)) ** rho_val
 
     return torch.cat([sigmas.to(torch.float32), torch.zeros(1, dtype=torch.float32, device=device)])
 
 
 # ============================================================================
-# 4. UNIVERSAL SAMPLER (FLOAT32 TAPERED ANCESTRAL RF + 2M LOG-SNR + CLASSIC SDE)
+# 4. CLARITY ART SOLVER (TAPERED ANCESTRAL RF + CLASSIC DPM++ 2M SDE)
 # ============================================================================
 
 def _cosine_directional_gate(
     v_cur: torch.Tensor,
     v_prev: torch.Tensor,
-    threshold: float = 0.90,
+    threshold: float = 0.85,
 ) -> torch.Tensor:
     """
     Per-sample cosine similarity gate in [0.0, 1.0].
@@ -391,7 +445,7 @@ def _cosine_directional_gate(
     return gate.to(torch.float32).view(*view_shape)
 
 
-def _rms_clamp_delta(delta: torch.Tensor, max_rms_mult: float = 1.8) -> torch.Tensor:
+def _rms_clamp_delta(delta: torch.Tensor, max_rms_mult: float = 2.2) -> torch.Tensor:
     """Clamps difference vectors relative to their per-sample RMS magnitude in float32."""
     b = delta.shape[0]
     flat = delta.reshape(b, -1).to(torch.float32)
@@ -401,13 +455,13 @@ def _rms_clamp_delta(delta: torch.Tensor, max_rms_mult: float = 1.8) -> torch.Te
     return torch.clamp(delta, -limit, limit)
 
 
-def _smoothstep_taper(sigma_next: float, taper_sigma: float) -> float:
-    """Cubic Hermite taper: 1.0 above taper_sigma, smoothly converging to 0.0 as sigma_next -> 0."""
-    if taper_sigma <= 1e-6 or sigma_next >= taper_sigma:
+def _smoothstep_taper(val: float, threshold: float) -> float:
+    """Cubic Hermite taper: 1.0 above threshold, smoothly converging to 0.0 as val -> 0."""
+    if threshold <= 1e-6 or val >= threshold:
         return 1.0
-    if sigma_next <= 0.0:
+    if val <= 0.0:
         return 0.0
-    u = sigma_next / taper_sigma
+    u = val / threshold
     return u * u * (3.0 - 2.0 * u)
 
 
@@ -417,7 +471,7 @@ def _flow_half_log_snr(sigma: float) -> float:
     return math.log((1.0 - s) / s)
 
 
-def _sample_noise(
+def _sample_independent_noise(
     x_ref: torch.Tensor,
     sigma: torch.Tensor,
     sigma_next: torch.Tensor,
@@ -425,31 +479,46 @@ def _sample_noise(
     seed: int | None,
     step_idx: int,
 ) -> torch.Tensor:
-    """Seed-reproducible, shape-safe Gaussian noise returned in float32 on x_ref's device."""
+    """
+    Phase-decoupled, seed-reproducible exact i.i.d. N(0, I) Gaussian noise in float32:
+      Draws two independent samples z1, z2 and forms 0.6*z1 - 0.8*z2 (exact unit variance
+      since 0.6^2 + (-0.8)^2 == 1.0), preserving pure white-noise spectral fidelity.
+    """
     if noise_sampler is not None:
         try:
-            n = noise_sampler(sigma, sigma_next)
-            if isinstance(n, torch.Tensor) and n.shape == x_ref.shape:
-                return n.to(device=x_ref.device, dtype=torch.float32)
+            z1 = noise_sampler(sigma, sigma_next)
+            z2 = noise_sampler(sigma, sigma_next)
+            if (
+                isinstance(z1, torch.Tensor)
+                and isinstance(z2, torch.Tensor)
+                and z1.shape == x_ref.shape
+                and z2.shape == x_ref.shape
+            ):
+                return (
+                    0.6 * z1.to(device=x_ref.device, dtype=torch.float32)
+                    - 0.8 * z2.to(device=x_ref.device, dtype=torch.float32)
+                )
         except Exception:
             pass
 
-    generator = None
+    gen1 = None
+    gen2 = None
     if seed is not None:
-        generator = torch.Generator(device=x_ref.device)
-        generator.manual_seed(int(seed) + 1009 + step_idx)
-    return torch.randn(x_ref.shape, device=x_ref.device, dtype=torch.float32, generator=generator)
+        gen1 = torch.Generator(device=x_ref.device)
+        gen1.manual_seed(int(seed) + 1009 + 2 * step_idx)
+        gen2 = torch.Generator(device=x_ref.device)
+        gen2.manual_seed(int(seed) + 1009 + 2 * step_idx + 1)
+
+    z1 = torch.randn(x_ref.shape, device=x_ref.device, dtype=torch.float32, generator=gen1)
+    z2 = torch.randn(x_ref.shape, device=x_ref.device, dtype=torch.float32, generator=gen2)
+    return 0.6 * z1 - 0.8 * z2
 
 
 def _resolve_second_order_flag(second_order: bool | str, num_steps: int) -> bool:
     if isinstance(second_order, str):
         mode = second_order.strip().lower()
-        if mode in ("off", "false", "0", "disabled", "none"):
-            return False
-        if mode in ("always", "force", "on"):
-            return True
-        return num_steps >= 16
-    return bool(second_order) and (num_steps >= 16)
+        return mode in ("always", "force", "on")
+    return False
 
 
 @torch.no_grad()
@@ -470,15 +539,11 @@ def sample_clarity_art(
 ) -> torch.Tensor:
     """
     Clarity Art Universal Sampler for ComfyUI:
-      - Automatic Flow Matching vs Classic Diffusion detection via model_sampling.
       - Float32 internal latent accumulation for high-shift stability and crisp high-res detail.
-      - Flow Matching / Rectified Flow:
-          * Tapered Ancestral RF: natural anatomy/texture early, crisp eyes/text finish as sigma -> 0.
-          * Cosine-gated, RMS-clamped log-SNR 2nd-order exponential refinement on 16+ steps
-            (automatically 1st-order on few-step Turbo runs < 16 steps).
-          * Multi-stage safe: clean segment handoff and terminal landing only when sigma_next == 0.
-      - Classic Diffusion (SDXL / SD 1.5 / V-Pred / EDM):
-          * Float32 DPM++ 2M SDE when eta > 0 (with smooth low-sigma taper) and exact DPM++ 2M when eta == 0.
+      - Phase-decoupled i.i.d. N(0, I) stochastic stream with exact seed reproducibility.
+      - Flow Matching: shift-invariant unshifted-time smoothstep taper supporting FLUX.3 (shift=16),
+        distilled flow_map checkpoints, PDD grids, and safe intermediate stage boundaries.
+      - Classic Diffusion (SDXL / SD 1.5 / V-Pred / EDM): cosine-gated float32 DPM++ 2M SDE.
     """
     extra_args = {} if extra_args is None else extra_args
     sigmas = sigmas.to(device=x.device, dtype=torch.float32)
@@ -497,6 +562,8 @@ def sample_clarity_art(
 
     model_sampling = _extract_model_sampling(model)
     is_flow = _is_const_flow(model_sampling, sigma_max=float(sigmas[0].item()))
+    is_pdd_grid = _is_pdd_grid_model(model_sampling)
+    is_flow_map = _is_flow_map_model(model)
 
     eta_base = 1.0 if eta is None else max(0.0, min(1.0, float(eta)))
     noise_scale = float(getattr(model_sampling, "noise_scale", 1.0)) if model_sampling is not None else 1.0
@@ -505,11 +572,20 @@ def sample_clarity_art(
     taper_sigma = max(0.0, min(0.60, float(eta_taper_sigma)))
     segment_handoff_mult = max(0.0, min(1.0, float(segment_handoff)))
 
+    # Phase-decouple the initial stochastic draw while keeping pure white-noise stats
+    if eta_base > 1e-6 and s_noise_val != 0.0 and not is_pdd_grid and noise_sampler is not None:
+        try:
+            _ = noise_sampler(sigmas[0], sigmas[1])
+        except Exception:
+            pass
+
     if is_flow:
         # ====================================================================
         # RECTIFIED FLOW / FLOW MATCHING INTEGRATOR (Float32 Accumulator)
         # ====================================================================
-        allow_2m = _resolve_second_order_flag(second_order, num_steps)
+        shift = _detect_optimal_shift(model_sampling, steps=num_steps, model=model)
+        allow_2m = _resolve_second_order_flag(second_order, num_steps) and (not is_pdd_grid) and (not is_flow_map)
+        t_thresh = 0.14 * (taper_sigma / 0.35)
 
         old_denoised: torch.Tensor | None = None
         h_last: float | None = None
@@ -531,7 +607,6 @@ def sample_clarity_art(
                     "denoised": denoised.to(orig_dtype),
                 })
 
-            # Terminal landing ONLY when sigma_next reaches zero (safe for multi-stage segments)
             if s_next <= 1e-6:
                 x_f32 = denoised
                 break
@@ -540,9 +615,12 @@ def sample_clarity_art(
                 continue
 
             s_cur_c = max(s_cur, 1e-5)
+            t_next = s_next / max(shift - (shift - 1.0) * s_next, 1e-8)
 
             is_segment_handoff = (i == num_steps - 1) and (s_next > 1e-6)
-            eta_step = eta_base * _smoothstep_taper(s_next, taper_sigma)
+            eta_step = 0.0 if is_pdd_grid else (eta_base * _smoothstep_taper(t_next, t_thresh))
+            if is_flow_map:
+                eta_step *= 0.25
             if is_segment_handoff:
                 eta_step *= segment_handoff_mult
 
@@ -554,7 +632,7 @@ def sample_clarity_art(
                 sigma_down = max(0.0, min(s_next, sigma_down))
 
             h_cur: float | None = None
-            if 1e-4 < s_cur_c < 1.0 - 1e-4 and 1e-4 < sigma_down < 1.0 - 1e-4:
+            if allow_2m and 1e-4 < s_cur_c < 1.0 - 1e-4 and 1e-4 < sigma_down < 1.0 - 1e-4:
                 h_cur = _flow_half_log_snr(sigma_down) - _flow_half_log_snr(s_cur_c)
 
             d_eff = denoised
@@ -588,7 +666,7 @@ def sample_clarity_art(
                 renoise = math.sqrt(max(0.0, renoise_sq))
                 x_f32 = (alpha_next / alpha_down) * x_f32
                 if renoise > 0.0 and s_noise_val != 0.0:
-                    noise = _sample_noise(x_f32, sigmas[i], sigmas[i + 1], noise_sampler, seed, i)
+                    noise = _sample_independent_noise(x_f32, sigmas[i], sigmas[i + 1], noise_sampler, seed, i)
                     x_f32 = x_f32 + noise * (s_noise_val * renoise)
 
             x_f32 = torch.nan_to_num(x_f32, nan=0.0, posinf=0.0, neginf=0.0)
@@ -599,7 +677,7 @@ def sample_clarity_art(
         return x_f32.to(orig_dtype)
 
     # ====================================================================
-    # CLASSIC DIFFUSION INTEGRATOR (SDXL / SD 1.5 - Float32 DPM++ 2M / SDE)
+    # CLASSIC DIFFUSION INTEGRATOR (SDXL / SD 1.5 - Float32 DPM++ 2M SDE)
     # ====================================================================
     old_denoised = None
     h_last = None
@@ -637,7 +715,10 @@ def sample_clarity_art(
         if abs(h) <= 1e-6:
             continue
 
-        eta_step = eta_base * _smoothstep_taper(s_next, classic_taper_sigma)
+        is_segment_handoff = (i == num_steps - 1) and (s_next > 1e-6)
+        eta_step = 0.0 if is_pdd_grid else (eta_base * _smoothstep_taper(s_next, classic_taper_sigma))
+        if is_segment_handoff:
+            eta_step *= segment_handoff_mult
         if eta_step <= 1e-6:
             eta_step = 0.0
 
@@ -661,7 +742,7 @@ def sample_clarity_art(
         if eta_step > 0.0 and s_noise_val != 0.0:
             noise_std = s_next * math.sqrt(max(0.0, -math.expm1(-2.0 * h * eta_step)))
             if noise_std > 0.0:
-                noise = _sample_noise(x_f32, sigmas[i], sigmas[i + 1], noise_sampler, seed, i)
+                noise = _sample_independent_noise(x_f32, sigmas[i], sigmas[i + 1], noise_sampler, seed, i)
                 x_f32 = x_f32 + noise * (s_noise_val * noise_std)
 
         x_f32 = torch.nan_to_num(x_f32, nan=0.0, posinf=0.0, neginf=0.0)
@@ -678,11 +759,8 @@ def sample_clarity_art(
 
 def register_clarity_art() -> None:
     """Idempotently registers clarity_art into ComfyUI's built-in sampler and scheduler registries."""
-    global _LOGGED_REGISTRATION
-
     name = "clarity_art"
 
-    # Sampler registration
     setattr(k_diffusion_sampling, f"sample_{name}", sample_clarity_art)
 
     if name not in comfy.samplers.KSAMPLER_NAMES:
@@ -692,20 +770,15 @@ def register_clarity_art() -> None:
     if name not in comfy.samplers.KSampler.SAMPLERS:
         comfy.samplers.KSampler.SAMPLERS.append(name)
 
-    # Scheduler registration
     comfy.samplers.SCHEDULER_HANDLERS[name] = comfy.samplers.SchedulerHandler(clarity_art_scheduler)
     if name not in comfy.samplers.SCHEDULER_NAMES:
         comfy.samplers.SCHEDULER_NAMES.append(name)
     if name not in comfy.samplers.KSampler.SCHEDULERS:
         comfy.samplers.KSampler.SCHEDULERS.append(name)
 
-    if not _LOGGED_REGISTRATION:
-        _LOGGED_REGISTRATION = True
-        print("[Clarity Art] Sampler & Scheduler ('clarity_art') registered in ComfyUI")
-
 
 # ============================================================================
-# 6. CUSTOM SAMPLING NODES (for SamplerCustomAdvanced fine-tuning)
+# 6. CUSTOM SAMPLING NODES (for SamplerCustomAdvanced workflows)
 # ============================================================================
 
 class ClarityArtSampler:
@@ -742,14 +815,14 @@ class ClarityArtSampler:
                         "min": 0.0,
                         "max": 0.60,
                         "step": 0.01,
-                        "tooltip": "Below this sigma, ancestral noise smoothly tapers toward 0 for crisp eyes, skin details, and typography. 0.0 disables taper.",
+                        "tooltip": "Shift-invariant stochastic taper strength (scaled relative to native diffusion time). 0.0 disables taper.",
                     },
                 ),
                 "second_order": (
                     ["auto (16+ steps)", "always", "off"],
                     {
                         "default": "auto (16+ steps)",
-                        "tooltip": "Cosine-gated log-SNR 2nd-order exponential refinement on Flow Matching models. Auto stays 1st-order on few-step Turbo runs.",
+                        "tooltip": "1st-order clean flow integration in auto/off modes; set to 'always' to enable log-SNR 2nd-order flow refinement.",
                     },
                 ),
                 "segment_handoff": (
@@ -769,7 +842,7 @@ class ClarityArtSampler:
     RETURN_NAMES = ("sampler",)
     FUNCTION = "get_sampler"
     CATEGORY = "sampling/custom_sampling/samplers"
-    DESCRIPTION = "Clarity Art universal sampler with float32 accumulation, smooth ancestral taper, auto 2nd-order RF refinement, and SDXL/SD1.5 DPM++ 2M SDE support."
+    DESCRIPTION = "Clarity Art universal sampler with float32 accumulation, shift-invariant native-time tapering, phase-decoupled Gaussian stream, and SDXL/SD1.5 DPM++ 2M SDE support."
 
     def get_sampler(self, eta, s_noise, eta_taper_sigma, second_order, segment_handoff):
         sampler = comfy.samplers.KSAMPLER(
@@ -802,14 +875,14 @@ class ClarityArtScheduler:
                         "min": 0.0,
                         "max": 0.50,
                         "step": 0.05,
-                        "tooltip": "Cubic low-sigma detail tail strength on multi-step non-Turbo runs (>= 16 steps, shift < 10). 0.0 = pure Mobius.",
+                        "tooltip": "Analytical S-detail curve strength for softening the terminal sigma drop across step counts. 0.0 = pure Mobius.",
                     },
                 ),
                 "shift_mode": (
                     ["auto", "model_native", "flux2_dynamic", "qwen21_dynamic", "manual"],
                     {
                         "default": "auto",
-                        "tooltip": "How Flow Matching time shift is resolved. 'auto' reads the model's native shift and applies dynamic resolution shift for Qwen 2.1 / FLUX.2 unless overridden by a ModelSampling patch.",
+                        "tooltip": "How Flow Matching time shift is resolved. 'auto' reads the model's native shift and applies dynamic resolution shifts unless overridden by a ModelSampling patch.",
                     },
                 ),
                 "shift_override": (
@@ -819,7 +892,7 @@ class ClarityArtScheduler:
                         "min": 0.0,
                         "max": 32.0,
                         "step": 0.05,
-                        "tooltip": "Linear Mobius shift factor used when shift_mode is 'manual' (e.g., 3.16 for FLUX.1/Krea 2, 5.0 for MOSS, 6.93 for FLUX.3).",
+                        "tooltip": "Linear Mobius shift factor used when shift_mode is 'manual' (e.g., 3.16 for FLUX.1/Krea 2, 5.0 for MOSS, 16.0 for FLUX.3).",
                     },
                 ),
                 "width": ("INT", {"default": 1024, "min": 64, "max": 16384, "step": 64, "tooltip": "Generation width in pixels (used for dynamic resolution shifts)."}),
@@ -831,7 +904,7 @@ class ClarityArtScheduler:
     RETURN_NAMES = ("sigmas",)
     FUNCTION = "get_sigmas"
     CATEGORY = "sampling/custom_sampling/schedulers"
-    DESCRIPTION = "Clarity Art native-calibrated spectral scheduler for Flow Matching (FLUX.1/2/3, Krea 2, Qwen 2.1, MOSS, Wan, Z-Image, MiniMax H3) and Classic Diffusion (SDXL / SD 1.5)."
+    DESCRIPTION = "Clarity Art native-calibrated spectral scheduler for Flow Matching (FLUX.1/2/3, Krea 2, Qwen 2.1, FIBO 2, MOSS, Wan, Z-Image, MiniMax H3) and Classic Diffusion (SDXL / SD 1.5)."
 
     def get_sigmas(self, model, steps, denoise, detail_curve, shift_mode, shift_override, width, height):
         if denoise <= 0.0:
